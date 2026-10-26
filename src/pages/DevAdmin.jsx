@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
-  getSnapshotIndex, scoreWeek, deleteSnapshot, clearAllSnapshots,
+  getSnapshotIndex, scoreWeek, deleteSnapshot, clearAllSnapshots, repairSnapshots,
 } from '@/lib/predictionLog';
 
 // ── Change this PIN to whatever you want ──────────────────────────────────────
@@ -371,7 +371,9 @@ export default function DevAdmin() {
   const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
-    if (authed) setIndex(getSnapshotIndex());
+    if (!authed) return;
+    repairSnapshots(); // split older mixed-week snapshots before grading
+    setIndex(getSnapshotIndex());
   }, [authed]);
 
   if (!authed) return <PinGate onUnlock={() => setAuthed(true)} />;

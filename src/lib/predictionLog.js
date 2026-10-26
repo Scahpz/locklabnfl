@@ -8,6 +8,7 @@ const MAX_WEEKS  = 20; // keep at most 20 weeks of history
 
 import { buildNameToIdFull, normName } from './propsNoBackend';
 import { getNFLWeek, getNFLSeason } from './nflWeek';
+import { setItemSafe } from './storage';
 
 // Map prop_type → Sleeper stat field(s) for result lookup. Arrays are summed
 // (Sleeper has no combined rush+rec field). Sleeper omits zero-valued stats,
@@ -48,54 +49,104 @@ function readIndex() {
 }
 
 function writeIndex(idx) {
-  try { localStorage.setItem(INDEX_KEY, JSON.stringify(idx)); } catch {}
+  setItemSafe(INDEX_KEY, JSON.stringify(idx));
 }
 
-// ── Save snapshot ─────────────────────────────────────────────────────────────
-// Call this when fresh props are loaded and graded, BEFORE game start.
-// `props` = array of graded prop objects from Props.jsx.
-export function savePredictionSnapshot(season, week, props) {
-  if (!season || !week || !props?.length) return;
+const itemKey = i => `${i.player_name}__${i.prop_type}`;
 
-  const items = props
-    .filter(p => p.player_name && p.prop_type && p.line != null)
-    .map(p => ({
-      player_id:   p.player_id   ?? p.id ?? '',
-      player_name: p.player_name,
-      team:        p.team        ?? '',
-      opponent:    p.opponent    ?? '',
-      position:    p.position    ?? '',
-      prop_type:   p.prop_type,
-      line:        p.line,
-      direction:   p.verdict === 'OVER' || p.verdict === 'UNDER' ? p.verdict : (p.lean ?? 'OVER'),
-      confidence:  p.confidence  ?? 50,
-      grade:       p.letterGrade ?? '',
-      over_prob:   p.overProb    ?? 50,
-      rank:        p.rankIdx     ?? 0,
-      scheduled_at: p.scheduled_at ?? '',
-      over_odds:   p.over_odds   ?? null,
-      under_odds:  p.under_odds  ?? null,
-    }));
+function toItem(p) {
+  return {
+    player_id:   p.player_id   ?? p.id ?? '',
+    player_name: p.player_name,
+    team:        p.team        ?? '',
+    opponent:    p.opponent    ?? '',
+    position:    p.position    ?? '',
+    prop_type:   p.prop_type,
+    line:        p.line,
+    direction:   p.verdict === 'OVER' || p.verdict === 'UNDER' ? p.verdict : (p.lean ?? 'OVER'),
+    confidence:  p.confidence  ?? 50,
+    grade:       p.letterGrade ?? '',
+    over_prob:   p.overProb    ?? 50,
+    rank:        p.rankIdx     ?? 0,
+    scheduled_at: p.scheduled_at ?? '',
+    over_odds:   p.over_odds   ?? null,
+    under_odds:  p.under_odds  ?? null,
+  };
+}
 
-  if (!items.length) return;
+// Merge items into the (season, week) snapshot — existing pre-game picks are never
+// overwritten, so later visits can only ADD props that weren't on the board yet.
+function mergeIntoWeek(season, week, items) {
+  const existing = getSnapshot(season, week);
+  const have = new Set((existing?.items ?? []).map(itemKey));
+  const added = items.filter(i => !have.has(itemKey(i)));
+  if (existing && !added.length) return 0;
+  const snap = {
+    season, week,
+    ts: existing?.ts ?? Date.now(),
+    updated: Date.now(),
+    items: [...(existing?.items ?? []), ...added],
+  };
+  if (!setItemSafe(SNAP_KEY(season, week), JSON.stringify(snap))) return 0;
 
-  try {
-    localStorage.setItem(SNAP_KEY(season, week), JSON.stringify({
-      season, week, ts: Date.now(), items,
-    }));
-  } catch { return; }
-
-  // Update index
   const idx = readIndex().filter(e => !(e.season === season && e.week === week));
-  idx.unshift({ season, week, ts: Date.now(), count: items.length });
+  idx.push({ season, week, ts: snap.ts, count: snap.items.length });
+  idx.sort((a, b) => b.season - a.season || b.week - a.week);
   if (idx.length > MAX_WEEKS) {
-    // Evict oldest
-    const evicted = idx.splice(MAX_WEEKS);
-    evicted.forEach(e => {
-      try { localStorage.removeItem(SNAP_KEY(e.season, e.week)); } catch {}
-    });
+    idx.splice(MAX_WEEKS).forEach(e => { try { localStorage.removeItem(SNAP_KEY(e.season, e.week)); } catch {} });
   }
   writeIndex(idx);
+  return added.length;
+}
+
+// ── Save snapshots ────────────────────────────────────────────────────────────
+// Call whenever fresh graded props load. Each prop is filed under ITS OWN game's
+// week (the board mixes weeks — e.g. Monday night + next week's slate), and only
+// props whose game hasn't kicked off are recorded, so nothing is graded in hindsight.
+export function savePredictionSnapshots(props, now = Date.now()) {
+  const groups = {};
+  for (const p of props ?? []) {
+    if (!p.player_name || !p.prop_type || p.line == null || !p.scheduled_at) continue;
+    const kickoff = Date.parse(p.scheduled_at);
+    if (!Number.isFinite(kickoff) || kickoff <= now) continue;
+    const week = getNFLWeek(p.scheduled_at);
+    if (!week) continue;
+    const key = `${getNFLSeason(p.scheduled_at)}_${week}`;
+    (groups[key] ??= []).push(toItem(p));
+  }
+  let added = 0;
+  for (const [key, items] of Object.entries(groups)) {
+    const [season, week] = key.split('_').map(Number);
+    added += mergeIntoWeek(season, week, items);
+  }
+  return added;
+}
+
+// One-time repair: older builds filed the whole board under the earliest game's
+// week, so a "week 5" snapshot could hold week 6 picks (graded against the wrong
+// week's stats). Move each item to the week its game is actually in.
+const REPAIR_FLAG = 'locklab_pred_repaired_v1';
+export function repairSnapshots() {
+  try { if (localStorage.getItem(REPAIR_FLAG)) return; } catch { return; }
+  for (const e of readIndex()) {
+    const snap = getSnapshot(e.season, e.week);
+    if (!snap?.items?.length) continue;
+    const stay = [], move = {};
+    for (const i of snap.items) {
+      const w = getNFLWeek(i.scheduled_at);
+      if (!w || w === e.week) { stay.push(i); continue; }
+      (move[`${getNFLSeason(i.scheduled_at)}_${w}`] ??= []).push(i);
+    }
+    if (!Object.keys(move).length) continue;
+    setItemSafe(SNAP_KEY(e.season, e.week), JSON.stringify({ ...snap, items: stay }));
+    const idx = readIndex().map(x => (x.season === e.season && x.week === e.week ? { ...x, count: stay.length } : x));
+    writeIndex(idx);
+    for (const [key, items] of Object.entries(move)) {
+      const [season, week] = key.split('_').map(Number);
+      mergeIntoWeek(season, week, items);
+    }
+  }
+  setItemSafe(REPAIR_FLAG, '1');
 }
 
 // ── Read snapshot ─────────────────────────────────────────────────────────────

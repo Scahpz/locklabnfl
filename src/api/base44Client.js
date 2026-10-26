@@ -1,11 +1,14 @@
 import { NFL_API } from '../lib/config';
 import { gradePicks } from '../lib/predictionLog';
+import { setItemSafe } from '../lib/storage';
 
 // Minimal localStorage-backed collection with the same async shape the pages
 // already call (list / create / update / delete).
 function localCollection(key) {
   const read = () => { try { return JSON.parse(localStorage.getItem(key) || '[]'); } catch { return []; } };
-  const write = rows => { localStorage.setItem(key, JSON.stringify(rows)); };
+  const write = rows => {
+    if (!setItemSafe(key, JSON.stringify(rows))) throw new Error('Browser storage is full');
+  };
   return {
     list: async () => read(),
     create: async data => {

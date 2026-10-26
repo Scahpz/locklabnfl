@@ -10,6 +10,7 @@
 import { NFL_API } from './config';
 import { getLeagueSettings, saveLeagueSettings, SCORING_FORMATS } from './leagueSettings';
 import { buildNameToIdFull, normName } from './propsNoBackend';
+import { setItemSafe } from './storage';
 
 const STORAGE_KEY = 'locklab_nfl_league_connection';
 const STALE_MS    = 6 * 60 * 60 * 1000; // rosters change — re-sync after 6h
@@ -33,7 +34,7 @@ export function getLeagueConnection() {
 }
 
 export function saveLeagueConnection(conn) {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(conn)); } catch {}
+  setItemSafe(STORAGE_KEY, JSON.stringify(conn));
 }
 
 export function clearLeagueConnection() {

@@ -17,7 +17,7 @@ import { NFL_API } from '@/lib/config';
 import { TEAM_STATS, updateLeagueAvgs, updateTeamDefStats } from '@/lib/teamStats';
 import { loadSleeperHistory, computeAnalyticsFromSleeper } from '@/lib/sleeperHistory';
 import { useSeasonStats } from '@/lib/nflSeasonStats';
-import { savePredictionSnapshot, getSnapshot } from '@/lib/predictionLog';
+import { savePredictionSnapshots, repairSnapshots } from '@/lib/predictionLog';
 import PropDetailModal from '@/components/props/PropDetailModal';
 import PageTabs, { useTabParam } from '@/components/common/PageTabs';
 import { loadInjuryIndexByName, injuryForName, isOutType } from '@/lib/injuries';
@@ -542,27 +542,15 @@ export default function Props() {
     }).filter(p => !isOutType(p.injury_key))); // OUT / IR / suspended → prop will be voided
   }, [rawProps, playerAnalytics, teamContext, weatherData, injuryIndex]);
 
-  // Auto-save prediction snapshot for dev accuracy tracking — fires once per (season, week),
-  // checked against localStorage rather than an in-session ref. A ref-only guard latches
-  // permanently after the first save and never re-arms for a new week if the tab/PWA stays
-  // open (or isn't hard-reloaded) across the week boundary — this keeps it correct per week.
+  // Auto-save prediction snapshots for dev accuracy tracking. Runs on every load:
+  // each prop is filed under its own game's week and only pre-game props are kept,
+  // so later visits add newly posted props without overwriting earlier picks.
   useEffect(() => {
     if (!enrichedProps.length || !isLive) return;
     // Only snapshot when we have real game log data (analytics have loaded)
-    const hasAnalytics = enrichedProps.some(p => p.avg_last_10 != null);
-    if (!hasAnalytics) return;
-
-    // Determine NFL week and season from first prop's game date
-    const firstProp = enrichedProps.find(p => p.scheduled_at);
-    const week = firstProp ? getNFLWeek(firstProp.scheduled_at) : null;
-    if (!week) return;
-    const season = new Date().getMonth() >= 8 ? new Date().getFullYear() : new Date().getFullYear() - 1;
-
-    // Already captured this week — don't overwrite the pre-game snapshot with
-    // hindsight-informed data from a later visit.
-    if (getSnapshot(season, week)) return;
-
-    const propsToSave = enrichedProps.map(p => {
+    if (!enrichedProps.some(p => p.avg_last_10 != null)) return;
+    repairSnapshots();
+    savePredictionSnapshots(enrichedProps.map(p => {
       const grade = gradeProp(p);
       return {
         ...p,
@@ -572,9 +560,7 @@ export default function Props() {
         overProb:    grade.overProb,
         letterGrade: toLetterGrade(grade.confidence),
       };
-    });
-
-    savePredictionSnapshot(season, week, propsToSave);
+    }));
   }, [enrichedProps, isLive]);
 
   // Open modal from URL params once data is loaded — must be after enrichedProps declaration

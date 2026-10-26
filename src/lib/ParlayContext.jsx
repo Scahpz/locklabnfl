@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
 import { gradeForDisplay } from '@/lib/grading';
+import { setItemSafe } from '@/lib/storage';
 
 const STORAGE_KEY = 'locklab_parlay_slip';
 
@@ -11,7 +12,7 @@ export function ParlayProvider({ children }) {
     try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch { return []; }
   });
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(legs)); } catch {}
+    setItemSafe(STORAGE_KEY, JSON.stringify(legs));
   }, [legs]);
 
   // Add a player prop leg
