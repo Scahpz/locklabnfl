@@ -240,93 +240,229 @@ function lineupWithIds(ctx, ids) {
   return { total: l.total, ids: l.starters.map(st => st.id).filter(Boolean) };
 }
 
-// ── Trade builder ─────────────────────────────────────────────────────────────
+// ── Trade engine ──────────────────────────────────────────────────────────────
+// One fairness rule used everywhere (suggested trades, trade-away, targets, builder):
+//   • my starting lineup (ROS FP/game) improves
+//   • theirs doesn't get meaningfully worse (≥ −THEIR_LOSS_OK)
+//   • ROS value exchanged is within a sane band — 1-for-1 ≈ even; the side
+//     sending two players pays a consolidation premium (it gets depth, not a stud)
+const THEIR_LOSS_OK = 0.3;
+const MY_MIN_GAIN   = 0.3;
+const BAND = { 1: [0.87, 1.15], 2: [1.0, 1.3] };
+
 function lineupValue(ctx, ids) {
   return optimalLineup(ctx, ids, id => rosPerGame(ctx, id), ctx.slots.filter(s => s !== 'K' && s !== 'DEF')).total;
 }
 
-function profileLabels(ctx, teams, teamId) {
-  const p = teamProfiles({ ...ctx, teams }).find(t => t.id === teamId);
-  return Object.fromEntries(TRADE_POSITIONS.map(pos => [pos, p.byPos[pos].label]));
+// Per-call cache of each team's current lineup value (the expensive part)
+function baseLineups(ctx) {
+  const cache = new Map();
+  return team => {
+    if (!cache.has(team.id)) cache.set(team.id, lineupValue(ctx, team.playerIds));
+    return cache.get(team.id);
+  };
 }
 
-/**
- * Offers for `targetId` (on another team) built from my roster. Realistic means:
- * my starting lineup improves, theirs doesn't get meaningfully worse, and the ROS
- * value sent is within a sane band of what I get back (consolidation costs extra).
- */
+export function fairnessLabel(valueGive, valueGet) {
+  const r = valueGive / Math.max(valueGet, 1);
+  if (Math.abs(r - 1) <= 0.08) return { label: 'Even value', tone: 'even' };
+  return r > 1
+    ? { label: `You add ${Math.round((r - 1) * 100)}%`, tone: 'over' }
+    : { label: `You save ${Math.round((1 - r) * 100)}%`, tone: 'under' };
+}
+
+/** Evaluate me giving `give` to `them` for `get`. Returns null if not fair. */
+function evaluate(ctx, base, me, them, give, get) {
+  const S = give.reduce((a, id) => a + rosTotal(ctx, id), 0);
+  const V = get.reduce((a, id) => a + rosTotal(ctx, id), 0);
+  if (V <= 0 || S <= 0) return null;
+  const [lo, hi] = BAND[Math.min(give.length, 2)];
+  if (S < lo * V || S > hi * V) return null;
+  const myAfter = lineupValue(ctx, [...me.playerIds.filter(id => !give.includes(id)), ...get]);
+  const myGain = myAfter - base(me);
+  if (myGain < MY_MIN_GAIN) return null;
+  const theirAfter = lineupValue(ctx, [...them.playerIds.filter(id => !get.includes(id)), ...give]);
+  const theirGain = theirAfter - base(them);
+  if (theirGain < -THEIR_LOSS_OK) return null;
+  return {
+    teamId: them.id, teamName: them.name, give, get,
+    valueGive: Math.round(S), valueGet: Math.round(V),
+    my:    { before: base(me), after: myAfter, gain: Math.round(myGain * 10) / 10 },
+    their: { before: base(them), after: theirAfter, gain: Math.round(theirGain * 10) / 10 },
+    fairness: fairnessLabel(S, V),
+    // Prefer deals that help both sides and swap near-equal value
+    score: Math.min(myGain, theirGain + 1.5) + Math.min(myGain, 4) * 0.25 - Math.abs(S - V) / V,
+  };
+}
+
+// My tradeable pieces: real ROS value, skill positions, best first
+function myPieces(ctx, me, limit = 12) {
+  return me.playerIds
+    .filter(id => TRADE_POSITIONS.includes(positionOf(ctx, id)) && rosTotal(ctx, id) > 0)
+    .sort((a, b) => rosTotal(ctx, b) - rosTotal(ctx, a))
+    .slice(0, limit);
+}
+
+function packagesFrom(pieces) {
+  const out = [];
+  for (let i = 0; i < pieces.length; i++) {
+    out.push([pieces[i]]);
+    for (let j = i + 1; j < pieces.length; j++) out.push([pieces[i], pieces[j]]);
+  }
+  return out;
+}
+
+// Best fair offers for one target. Drops padded packages (a smaller one already works).
+function offersFor(ctx, base, me, them, targetId, pkgs, limit = 3) {
+  const found = [];
+  for (const pkg of pkgs) {
+    const o = evaluate(ctx, base, me, them, pkg, [String(targetId)]);
+    if (o) found.push(o);
+  }
+  found.sort((a, b) => b.score - a.score);
+  return found
+    .filter(o => !found.some(x => x !== o && x.give.length < o.give.length && x.give.every(id => o.give.includes(id))))
+    .slice(0, limit);
+}
+
+function describeOffer(ctx, o, profiles) {
+  const mine = needsAndSurplus(profiles.find(p => p.id === ctx.myTeamId) ?? profiles[0]);
+  const theirs = needsAndSurplus(profiles.find(p => p.id === o.teamId));
+  const givePos = [...new Set(o.give.map(id => positionOf(ctx, id)))];
+  const getPos = positionOf(ctx, o.get[0]);
+  const parts = [];
+  if (givePos.some(p => mine.surplus.includes(p))) parts.push(`deals from your ${givePos.filter(p => mine.surplus.includes(p)).join('/')} surplus`);
+  if (mine.needs.includes(getPos)) parts.push(`fills your ${getPos} need`);
+  const fills = givePos.filter(p => theirs.needs.includes(p));
+  if (fills.length) parts.push(`gives ${o.teamName} the ${fills.join('/')} help they need`);
+  parts.push(o.their.gain >= 0.3 ? 'improves their lineup too' : 'about lineup-neutral for them');
+  return parts.join(' · ');
+}
+
+/** Position-strength labels before/after an offer, for both sides (display only). */
+export function offerLabels(ctx, myTeamId, o) {
+  const after = ctx.teams.map(t => (t.id === myTeamId
+    ? { ...t, playerIds: [...t.playerIds.filter(id => !o.give.includes(id)), ...o.get] }
+    : t.id === o.teamId
+      ? { ...t, playerIds: [...t.playerIds.filter(id => !o.get.includes(id)), ...o.give] }
+      : t));
+  const labels = (teams, id) => {
+    const p = teamProfiles({ ...ctx, teams }).find(t => t.id === id);
+    return Object.fromEntries(TRADE_POSITIONS.map(pos => [pos, p.byPos[pos].label]));
+  };
+  return {
+    myBefore: labels(ctx.teams, myTeamId), myAfter: labels(after, myTeamId),
+    theirBefore: labels(ctx.teams, o.teamId), theirAfter: labels(after, o.teamId),
+  };
+}
+
+/** Offers for one specific player (manual builder). */
 export function buildTradeOffers(ctx, myTeamId, targetId) {
   const me = ctx.teams.find(t => t.id === myTeamId);
   const them = ctx.teams.find(t => t.playerIds.includes(String(targetId)));
   if (!me || !them || them.id === me.id) return { offers: [], them: null };
-  const V = rosTotal(ctx, targetId);
-  if (V <= 0) return { offers: [], them, error: 'No rest-of-season projection for this player yet.' };
-
+  if (rosTotal(ctx, targetId) <= 0) return { offers: [], them, error: 'No rest-of-season projection for this player yet.' };
+  const base = baseLineups(ctx);
   const profiles = teamProfiles(ctx);
-  const mySurplus = needsAndSurplus(profiles.find(p => p.id === me.id)).surplus;
-  const theirNeeds = needsAndSurplus(profiles.find(p => p.id === them.id)).needs;
+  const offers = offersFor(ctx, base, me, them, targetId, packagesFrom(myPieces(ctx, me, 14)))
+    .map(o => ({ ...o, reason: describeOffer({ ...ctx, myTeamId }, o, profiles) }));
+  return { offers, them };
+}
 
-  const pieces = me.playerIds
-    .filter(id => TRADE_POSITIONS.includes(positionOf(ctx, id)) && rosTotal(ctx, id) > 0)
-    .sort((a, b) => rosTotal(ctx, b) - rosTotal(ctx, a))
-    .slice(0, 14);
-  const packages = [];
-  for (let i = 0; i < pieces.length; i++) {
-    packages.push([pieces[i]]);
-    for (let j = i + 1; j < pieces.length; j++) packages.push([pieces[i], pieces[j]]);
+/**
+ * Whole-league trade plan for my team:
+ *   needs / surplus           where I'm thin / deep (vs league median)
+ *   targetsByPos[pos]         players on other teams that upgrade my lineup AND have
+ *                             at least one fair offer from my roster (best offer attached)
+ *   tradeAway                 my players to move (surplus depth or sell-high), with the
+ *                             teams that need them and the fair return each could give
+ *   suggested                 best complete fair trades, one per partner team
+ */
+export function buildTradePlan(ctx, myTeamId) {
+  const me = ctx.teams.find(t => t.id === myTeamId);
+  if (!me) return null;
+  const c = { ...ctx, myTeamId };
+  const base = baseLineups(c);
+  const profiles = teamProfiles(c);
+  const mineProfile = profiles.find(p => p.id === myTeamId);
+  const { needs, surplus } = needsAndSurplus(mineProfile);
+  const myBase = optimalLineup(c, me.playerIds, id => rosPerGame(c, id), c.slots.filter(s => s !== 'K' && s !== 'DEF'));
+  const myStarters = new Set(myBase.starters.map(s => s.id).filter(Boolean));
+  const pkgs = packagesFrom(myPieces(c, me));
+
+  // ── Targets by position ──
+  const targetsByPos = Object.fromEntries(TRADE_POSITIONS.map(p => [p, []]));
+  for (const other of profiles) {
+    if (other.id === myTeamId) continue;
+    const them = c.teams.find(t => t.id === other.id);
+    const theirNeeds = needsAndSurplus(other).needs;
+    for (const pos of TRADE_POSITIONS) {
+      for (const id of other.byPos[pos].ids.slice(0, other.byPos[pos].k + 2)) {
+        // Quick prune: does he even improve my lineup if added for free?
+        const free = lineupValue(c, [...me.playerIds, id]) - base(me);
+        if (free < 0.5) continue;
+        const [best] = offersFor(c, base, me, them, id, pkgs, 1);
+        if (!best) continue;
+        const giveNames = best.give.map(g => nameOf(c, g)).join(' + ');
+        targetsByPos[pos].push({
+          id, pos, teamId: other.id, teamName: other.name, offer: { ...best, reason: describeOffer(c, best, profiles) },
+          reason: `${other.byPos[pos].label === 'Deep' ? `${other.name} is deep at ${pos}` : `On ${other.name}`}` +
+            `${theirNeeds.length ? `, thin at ${theirNeeds.join('/')}` : ''}. Fair for ${giveNames} — you +${best.my.gain} FP/g, them ${best.their.gain >= 0 ? '+' : ''}${best.their.gain}.`,
+          sortKey: best.my.gain + (needs.includes(pos) ? 1 : 0),
+        });
+      }
+    }
   }
+  for (const pos of TRADE_POSITIONS) targetsByPos[pos].sort((a, b) => b.sortKey - a.sortKey).splice(8);
 
-  const myBefore = lineupValue(ctx, me.playerIds);
-  const theirBefore = lineupValue(ctx, them.playerIds);
-  const offers = [];
-  for (const pkg of packages) {
-    const S = pkg.reduce((a, id) => a + rosTotal(ctx, id), 0);
-    const lo = pkg.length === 1 ? 0.9 * V : 1.05 * V;
-    const hi = pkg.length === 1 ? 1.3 * V : 1.55 * V;
-    if (S < lo || S > hi) continue;
-    const myAfterIds = [...me.playerIds.filter(id => !pkg.includes(id)), String(targetId)];
-    const theirAfterIds = [...them.playerIds.filter(id => id !== String(targetId)), ...pkg];
-    const myAfter = lineupValue(ctx, myAfterIds);
-    const theirAfter = lineupValue(ctx, theirAfterIds);
-    const myGain = myAfter - myBefore;
-    const theirGain = theirAfter - theirBefore;
-    if (myGain <= 0.2 || theirGain < -1.0) continue;
-    const fitsNeed = pkg.some(id => theirNeeds.includes(positionOf(ctx, id)));
-    const fromSurplus = pkg.every(id => mySurplus.includes(positionOf(ctx, id)));
-    offers.push({
-      give: pkg, get: [String(targetId)], valueGive: Math.round(S), valueGet: Math.round(V),
-      my:    { before: myBefore, after: myAfter, gain: Math.round(myGain * 10) / 10 },
-      their: { before: theirBefore, after: theirAfter, gain: Math.round(theirGain * 10) / 10 },
-      score: Math.min(myGain, theirGain + 1) + (fitsNeed ? 1 : 0) + (fromSurplus ? 0.75 : 0) - Math.abs(S - V) / Math.max(V, 1),
-      fitsNeed, fromSurplus,
+  // ── Trade away ──
+  const sells = new Map(sellCandidates(c, me).map(s => [s.id, s.reason]));
+  const away = [];
+  for (const id of myPieces(c, me, 16)) {
+    const pos = positionOf(c, id);
+    const isSurplus = surplus.includes(pos) && !myStarters.has(id);
+    const sellReason = sells.get(id);
+    if (!isSurplus && !sellReason) continue;
+    // Which teams would actually start him, and what fair return each offers
+    const fits = [];
+    for (const other of profiles) {
+      if (other.id === myTeamId) continue;
+      const them = c.teams.find(t => t.id === other.id);
+      const theirGain = lineupValue(c, [...them.playerIds, id]) - base(them);
+      if (theirGain < 0.5) continue;
+      // Best fair return from their roster, ideally at my need positions
+      let best = null;
+      const returns = them.playerIds
+        .filter(r => TRADE_POSITIONS.includes(positionOf(c, r)) && rosTotal(c, r) > 0)
+        .sort((a, b) => (needs.includes(positionOf(c, b)) - needs.includes(positionOf(c, a))) || rosTotal(c, b) - rosTotal(c, a))
+        .slice(0, 8);
+      for (const r of returns) {
+        const o = evaluate(c, base, me, them, [id], [r]);
+        if (o && (!best || o.score > best.score)) best = o;
+      }
+      fits.push({ teamId: other.id, teamName: other.name, theirGain: Math.round(theirGain * 10) / 10, need: needsAndSurplus(other).needs.includes(pos), best });
+    }
+    fits.sort((a, b) => (!!b.best - !!a.best) || (b.need - a.need) || b.theirGain - a.theirGain);
+    away.push({
+      id, pos,
+      reason: sellReason ?? `Bench depth at ${pos}, where you’re deep — worth more to a team that would start him`,
+      fits: fits.slice(0, 3).map(f => ({ ...f, best: f.best ? { ...f.best, reason: describeOffer(c, f.best, profiles) } : null })),
     });
   }
-  offers.sort((a, b) => b.score - a.score);
-  // Drop padded offers: if a smaller package already works, adding players to it
-  // only overpays for the same result.
-  const lean = offers.filter(o => !offers.some(x =>
-    x !== o && x.give.length < o.give.length && x.give.every(id => o.give.includes(id))));
-  const top = lean.slice(0, 3).map(o => {
-    const teamsAfter = ctx.teams.map(t => (t.id === me.id
-      ? { ...t, playerIds: [...me.playerIds.filter(id => !o.give.includes(id)), String(targetId)] }
-      : t.id === them.id
-        ? { ...t, playerIds: [...them.playerIds.filter(id => id !== String(targetId)), ...o.give] }
-        : t));
-    const why = [
-      o.fromSurplus ? 'deals from your surplus' : null,
-      o.fitsNeed ? `fills ${them.name}’s need` : null,
-      o.their.gain >= 0 ? 'improves their lineup too' : 'roughly lineup-neutral for them',
-    ].filter(Boolean).join(' · ');
-    return {
-      ...o,
-      reason: why,
-      labels: {
-        myBefore: profileLabels(ctx, ctx.teams, me.id), myAfter: profileLabels(ctx, teamsAfter, me.id),
-        theirBefore: profileLabels(ctx, ctx.teams, them.id), theirAfter: profileLabels(ctx, teamsAfter, them.id),
-      },
-    };
-  });
-  return { offers: top, them };
+
+  // ── Suggested trades: best fair deal per partner, from all of the above ──
+  const pool = [
+    ...Object.values(targetsByPos).flat().map(t => t.offer),
+    ...away.flatMap(a => a.fits.map(f => f.best).filter(Boolean)),
+  ];
+  const byTeam = new Map();
+  for (const o of pool) {
+    const cur = byTeam.get(o.teamId);
+    if (!cur || o.score > cur.score) byTeam.set(o.teamId, o);
+  }
+  const suggested = [...byTeam.values()].sort((a, b) => b.score - a.score).slice(0, 5);
+
+  return { needs, surplus, profile: mineProfile, targetsByPos, tradeAway: away.slice(0, 6), suggested };
 }
 
 // ── Weekly matchup prediction ─────────────────────────────────────────────────

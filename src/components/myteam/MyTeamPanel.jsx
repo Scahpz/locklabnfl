@@ -8,7 +8,7 @@ import { indexRos } from '@/lib/rosRankings';
 import {
   SLOT_LABEL, TRADE_POSITIONS, positionOf, nameOf, weeklyPoints, rosPerGame,
   optimalLineup, teamProfiles, needsAndSurplus, sellCandidates, handcuffs,
-  tradeTargets, buildTradeOffers, predictMatchup,
+  tradeTargets, buildTradeOffers, buildTradePlan, offerLabels, predictMatchup,
 } from '@/lib/teamAnalysis';
 
 const CARD = 'rounded-2xl border border-white/6 bg-[hsl(222,47%,9%)]';
@@ -360,52 +360,227 @@ function AdviceView({ ctx, team, onTrade }) {
   );
 }
 
-// ── Trade builder ─────────────────────────────────────────────────────────────
+// ── Trade ─────────────────────────────────────────────────────────────────────
+const FAIR_CLS = {
+  even:  'bg-emerald-500/15 border-emerald-500/30 text-emerald-400',
+  under: 'bg-sky-500/15 border-sky-500/30 text-sky-400',
+  over:  'bg-amber-500/15 border-amber-500/30 text-amber-400',
+};
+
+function FairChip({ offer }) {
+  return (
+    <span className={cn('text-[10px] font-bold px-1.5 py-0.5 rounded-md border whitespace-nowrap', FAIR_CLS[offer.fairness.tone])}>
+      {offer.fairness.label}
+    </span>
+  );
+}
+
 function TradeView({ ctx, team, target, setTarget }) {
+  // The whole-league search is a few thousand lineup solves — run it after paint
+  const [plan, setPlan] = useState(null);
+  useEffect(() => {
+    setPlan(null);
+    const t = setTimeout(() => setPlan(buildTradePlan(ctx, team.id) ?? { empty: true }), 30);
+    return () => clearTimeout(t);
+  }, [ctx, team.id]);
+
+  if (!plan) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 text-sm text-muted-foreground gap-2">
+        <Loader2 className="w-5 h-5 animate-spin" />
+        Checking every roster in your league for fair trades…
+      </div>
+    );
+  }
+  if (plan.empty) return null;
+  return (
+    <div className="space-y-6">
+      <PlanHeader plan={plan} />
+      <SuggestedTrades ctx={ctx} team={team} plan={plan} />
+      <TradeAway ctx={ctx} team={team} plan={plan} />
+      <TargetsByPosition ctx={ctx} team={team} plan={plan} />
+      <ManualBuilder ctx={ctx} team={team} target={target} setTarget={setTarget} />
+    </div>
+  );
+}
+
+function PlanHeader({ plan }) {
+  return (
+    <div className={cn(CARD, 'p-4 space-y-2.5')}>
+      <SectionTitle icon={Shield}>Your trade plan</SectionTitle>
+      <div className="flex gap-1.5 flex-wrap">
+        {TRADE_POSITIONS.map(pos => (
+          <span key={pos} className={cn('text-[10px] font-bold px-2 py-0.5 rounded-md border', LABEL_CLS[plan.profile.byPos[pos].label])}>
+            {pos} · {plan.profile.byPos[pos].label}
+          </span>
+        ))}
+      </div>
+      <p className="text-[12px] text-muted-foreground">
+        {plan.surplus.length
+          ? <>Deal from <span className="text-emerald-400 font-semibold">{plan.surplus.join(', ')}</span> depth to fix </>
+          : <>No real surplus to deal from — you’ll pay with starters to fix </>}
+        <span className="text-red-400 font-semibold">{plan.needs.join(', ')}</span>.
+        Every trade below is fair: your starting lineup improves, theirs stays about even or improves, and the rest-of-season value is within ~15%.
+      </p>
+    </div>
+  );
+}
+
+function SuggestedTrades({ ctx, team, plan }) {
+  return (
+    <div className="space-y-2">
+      <SectionTitle icon={ArrowRightLeft} note="best fair deal with each team">Suggested trades</SectionTitle>
+      {plan.suggested.map((o, i) => <OfferCard key={i} ctx={ctx} offer={o} myId={team.id} myName={team.name} />)}
+      {plan.suggested.length === 0 && (
+        <p className={cn(CARD, 'p-4 text-xs text-muted-foreground')}>
+          No fair trades right now — nothing that improves your lineup would leave the other team even.
+          This usually means your roster is already balanced, or other teams are thin where you’re thin.
+        </p>
+      )}
+    </div>
+  );
+}
+
+function TradeAway({ ctx, team, plan }) {
+  const [open, setOpen] = useState(null);
+  if (!plan.tradeAway.length) return null;
+  return (
+    <div className="space-y-2">
+      <SectionTitle icon={TrendingDown} note="where they’d start and what you’d get">Trade away</SectionTitle>
+      {plan.tradeAway.map(a => (
+        <div key={a.id} className={cn(CARD, 'p-3.5 space-y-2.5')}>
+          <PlayerLine ctx={ctx} id={a.id} right={<span className="text-xs text-muted-foreground tabular-nums">{rosPerGame(ctx, a.id)} /g ROS</span>} />
+          <p className="text-[11px] text-muted-foreground">{a.reason}</p>
+          {a.fits.length ? (
+            <div className="space-y-1.5 pt-2 border-t border-white/5">
+              {a.fits.map(f => {
+                const key = `${a.id}_${f.teamId}`;
+                return (
+                  <div key={key} className="space-y-2">
+                    <button
+                      onClick={() => f.best && setOpen(open === key ? null : key)}
+                      className={cn('w-full flex items-center justify-between gap-2 text-left', f.best && 'hover:opacity-90')}
+                    >
+                      <span className="text-[12px] text-foreground min-w-0 truncate">
+                        <span className="font-semibold">{f.teamName}</span>
+                        <span className="text-muted-foreground"> · {f.need ? `thin at ${a.pos}, ` : ''}+{f.theirGain} FP/g for them</span>
+                      </span>
+                      {f.best ? (
+                        <span className="flex items-center gap-1.5 flex-shrink-0">
+                          <span className="text-[11px] text-primary truncate max-w-[120px]">for {nameOf(ctx, f.best.get[0])}</span>
+                          <FairChip offer={f.best} />
+                        </span>
+                      ) : (
+                        <span className="text-[10px] text-muted-foreground flex-shrink-0">no fair 1-for-1</span>
+                      )}
+                    </button>
+                    {open === key && f.best && <OfferCard ctx={ctx} offer={f.best} myId={team.id} myName={team.name} compact />}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-muted-foreground pt-2 border-t border-white/5">No team would start him over what they have.</p>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function TargetsByPosition({ ctx, team, plan }) {
+  const firstWithTargets = TRADE_POSITIONS.find(p => plan.targetsByPos[p].length) ?? 'RB';
+  const [pos, setPos] = useState(plan.needs.find(p => plan.targetsByPos[p].length) ?? firstWithTargets);
+  const [open, setOpen] = useState(null);
+  const list = plan.targetsByPos[pos];
+  return (
+    <div className="space-y-2">
+      <SectionTitle icon={Users} note="only players you can get fairly">Trade targets</SectionTitle>
+      <div className="flex gap-1">
+        {TRADE_POSITIONS.map(p => (
+          <button
+            key={p}
+            onClick={() => { setPos(p); setOpen(null); }}
+            className={cn(
+              'flex-1 px-2 py-1.5 text-[12px] font-semibold rounded-lg border transition-colors',
+              pos === p ? 'bg-primary/20 text-primary border-primary/30' : 'text-muted-foreground border-white/6 hover:text-foreground',
+            )}
+          >
+            {p} <span className="text-[10px] opacity-70">{plan.targetsByPos[p].length}</span>
+            {plan.needs.includes(p) && <span className="ml-1 text-[9px] text-red-400">NEED</span>}
+          </button>
+        ))}
+      </div>
+      <div className="space-y-2">
+        {list.map(t => (
+          <div key={t.id} className={cn(CARD, 'p-3.5 space-y-2')}>
+            <button onClick={() => setOpen(open === t.id ? null : t.id)} className="w-full text-left space-y-2">
+              <PlayerLine ctx={ctx} id={t.id} sub={`${t.pos} · ${t.teamName}`}
+                right={<span className="text-sm font-semibold text-emerald-400 tabular-nums">+{t.offer.my.gain}<span className="text-[10px] text-muted-foreground font-normal"> /g</span></span>} />
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] text-muted-foreground">Give {t.offer.give.map(id => nameOf(ctx, id)).join(' + ')}</span>
+                <FairChip offer={t.offer} />
+              </div>
+              <p className="text-[11px] text-muted-foreground">{t.reason}</p>
+            </button>
+            {open === t.id && <OfferCard ctx={ctx} offer={t.offer} myId={team.id} myName={team.name} compact />}
+          </div>
+        ))}
+        {list.length === 0 && (
+          <p className={cn(CARD, 'p-4 text-xs text-muted-foreground')}>
+            No {pos}s on other teams that would start for you and that you can get with a fair offer.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ManualBuilder({ ctx, team, target, setTarget }) {
   const [query, setQuery] = useState('');
   const options = useMemo(() => {
     const q = query.trim().toLowerCase();
+    if (!q && !target) return [];
     return ctx.teams
       .filter(t => t.id !== team.id)
       .flatMap(t => t.playerIds.map(id => ({ id, teamName: t.name })))
       .filter(o => TRADE_POSITIONS.includes(positionOf(ctx, o.id)) && ctx.rosIdx[o.id])
       .filter(o => !q || nameOf(ctx, o.id).toLowerCase().includes(q))
       .sort((a, b) => rosPerGame(ctx, b.id) - rosPerGame(ctx, a.id))
-      .slice(0, q ? 20 : 8);
-  }, [ctx, team, query]);
+      .slice(0, 12);
+  }, [ctx, team, query, target]);
   const result = useMemo(() => (target ? buildTradeOffers(ctx, team.id, target) : null), [ctx, team, target]);
 
   return (
-    <div className="space-y-4">
-      <div className="space-y-2">
-        <SectionTitle icon={ArrowRightLeft}>Who do you want?</SectionTitle>
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
-          <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search players on other teams…"
-            className="w-full bg-white/5 border border-white/10 rounded-xl pl-9 pr-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary/40" />
-        </div>
+    <div className="space-y-2">
+      <SectionTitle icon={Search}>Build a trade for anyone</SectionTitle>
+      <div className="relative">
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
+        <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search players on other teams…"
+          className="w-full bg-white/5 border border-white/10 rounded-xl pl-9 pr-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary/40" />
+      </div>
+      {query.trim() && (
         <div className={cn(CARD, 'divide-y divide-white/5')}>
           {options.map(o => (
-            <button key={o.id} onClick={() => setTarget(o.id)}
+            <button key={o.id} onClick={() => { setTarget(o.id); setQuery(''); }}
               className={cn('w-full text-left px-3.5 py-2.5 hover:bg-white/3', target === o.id && 'bg-primary/8')}>
               <PlayerLine ctx={ctx} id={o.id} sub={`${positionOf(ctx, o.id)} · ${o.teamName}`}
                 right={<span className="text-xs text-muted-foreground tabular-nums">{rosPerGame(ctx, o.id)} /g</span>} />
             </button>
           ))}
+          {options.length === 0 && <p className="px-3.5 py-3 text-xs text-muted-foreground">No matching players on other teams.</p>}
         </div>
-      </div>
-
+      )}
       {result && (
         <div className="space-y-2">
-          <SectionTitle note={result.them ? `with ${result.them.name}` : null}>Offers for {nameOf(ctx, target)}</SectionTitle>
+          <div className="text-[12px] text-muted-foreground">Offers for <span className="text-foreground font-semibold">{nameOf(ctx, target)}</span>{result.them ? ` (${result.them.name})` : ''}</div>
           {result.error && <p className="text-xs text-muted-foreground">{result.error}</p>}
           {!result.error && result.offers.length === 0 && (
             <p className={cn(CARD, 'p-4 text-xs text-muted-foreground')}>
-              No realistic offer from your roster — anything that helps your lineup would leave {result.them?.name ?? 'them'} clearly worse.
-              Try a target at a position where you have depth to spare.
+              No fair offer from your roster — anything that helps your lineup would leave {result.them?.name ?? 'them'} clearly worse.
             </p>
           )}
-          {result.offers.map((o, i) => <OfferCard key={i} ctx={ctx} offer={o} myName={team.name} theirName={result.them.name} />)}
+          {result.offers.map((o, i) => <OfferCard key={i} ctx={ctx} offer={o} myId={team.id} myName={team.name} />)}
         </div>
       )}
     </div>
@@ -435,9 +610,17 @@ function SideChange({ title, side, labelsBefore, labelsAfter }) {
   );
 }
 
-function OfferCard({ ctx, offer, myName, theirName }) {
+function OfferCard({ ctx, offer, myId, myName, compact }) {
+  // Position-strength changes are only computed for cards actually on screen
+  const labels = useMemo(() => offerLabels(ctx, myId, offer), [ctx, myId, offer]);
   return (
-    <div className={cn(CARD, 'p-3.5 space-y-3')}>
+    <div className={cn(compact ? 'rounded-xl border border-white/8 bg-white/2' : CARD, 'p-3.5 space-y-3')}>
+      {!compact && (
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[12px] font-semibold text-foreground truncate">with {offer.teamName}</span>
+          <FairChip offer={offer} />
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-3">
         <div className="space-y-1.5 min-w-0">
           <div className="text-[10px] uppercase tracking-wider text-red-400">You give</div>
@@ -449,10 +632,10 @@ function OfferCard({ ctx, offer, myName, theirName }) {
         </div>
       </div>
       <div className="flex gap-3 pt-2.5 border-t border-white/5">
-        <SideChange title={myName} side={offer.my} labelsBefore={offer.labels.myBefore} labelsAfter={offer.labels.myAfter} />
-        <SideChange title={theirName} side={offer.their} labelsBefore={offer.labels.theirBefore} labelsAfter={offer.labels.theirAfter} />
+        <SideChange title={myName} side={offer.my} labelsBefore={labels.myBefore} labelsAfter={labels.myAfter} />
+        <SideChange title={offer.teamName} side={offer.their} labelsBefore={labels.theirBefore} labelsAfter={labels.theirAfter} />
       </div>
-      <p className="text-[11px] text-muted-foreground">ROS value {offer.valueGive} for {offer.valueGet} · {offer.reason}</p>
+      <p className="text-[11px] text-muted-foreground">ROS value {offer.valueGive} for {offer.valueGet}{offer.reason ? ` · ${offer.reason}` : ''}</p>
     </div>
   );
 }
