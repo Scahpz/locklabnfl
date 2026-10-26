@@ -46,26 +46,51 @@ export function rosPerGame(ctx, id) { return ctx.rosIdx[id]?.perGame ?? 0; }
 export function rosTotal(ctx, id)   { return ctx.rosIdx[id]?.rosPoints ?? 0; }
 
 // ── Lineup solver ─────────────────────────────────────────────────────────────
-// Greedy, most-restrictive slot first — optimal for standard NFL slot shapes.
+// Exact: take players best-first and seat each one, re-seating already-placed
+// players along an augmenting path when that frees a slot. Because a player's
+// value doesn't depend on which slot he fills, best-first + augmenting paths is
+// optimal (transversal matroid) — unlike slot-by-slot greedy, which can strand a
+// slot when flexes overlap (e.g. W/R and W/T both wanting the same WR).
 export function optimalLineup(ctx, ids, valueOf, slots) {
   const pool = ids.map(id => ({ id, pos: positionOf(ctx, id), value: valueOf(id) }))
     .filter(p => p.pos)
     .sort((a, b) => b.value - a.value);
-  const order = slots
-    .map((slot, i) => ({ slot, i, elig: SLOT_ELIGIBLE[slot] ?? [] }))
-    .filter(s => s.elig.length)
-    .sort((a, b) => a.elig.length - b.elig.length || a.i - b.i);
-  const used = new Set();
-  const filled = [];
-  for (const s of order) {
-    const pick = pool.find(p => !used.has(p.id) && s.elig.includes(p.pos));
-    if (pick) used.add(pick.id);
-    filled.push({ slot: s.slot, i: s.i, id: pick?.id ?? null, value: pick?.value ?? 0 });
+  const seats = slots.map((slot, i) => ({ slot, i, elig: SLOT_ELIGIBLE[slot] ?? [] })).filter(s => s.elig.length);
+  const owner = new Array(seats.length).fill(-1); // seat → pool index
+
+  const place = (pi, seen) => {
+    for (let si = 0; si < seats.length; si++) {
+      if (seen[si] || !seats[si].elig.includes(pool[pi].pos)) continue;
+      seen[si] = true;
+      if (owner[si] === -1 || place(owner[si], seen)) { owner[si] = pi; return true; }
+    }
+    return false;
+  };
+  for (let pi = 0; pi < pool.length; pi++) {
+    if (!owner.includes(-1)) break;
+    place(pi, new Array(seats.length).fill(false));
   }
-  filled.sort((a, b) => a.i - b.i);
+
+  // Cosmetic: when two seated players could swap slots, put the better one in the
+  // earlier slot (QB before SUPER_FLEX, RB before FLEX) so lineups read naturally.
+  for (let changed = true; changed;) {
+    changed = false;
+    for (let a = 0; a < seats.length; a++) for (let b = a + 1; b < seats.length; b++) {
+      const pa = owner[a], pb = owner[b];
+      if (pb === -1 || (pa !== -1 && pool[pa].value >= pool[pb].value)) continue;
+      if (!seats[a].elig.includes(pool[pb].pos) || (pa !== -1 && !seats[b].elig.includes(pool[pa].pos))) continue;
+      owner[a] = pb; owner[b] = pa; changed = true;
+    }
+  }
+
+  const used = new Set(owner.filter(x => x !== -1));
+  const filled = seats.map((s, si) => {
+    const p = owner[si] === -1 ? null : pool[owner[si]];
+    return { slot: s.slot, i: s.i, id: p?.id ?? null, value: p?.value ?? 0 };
+  });
   return {
     starters: filled,
-    bench: pool.filter(p => !used.has(p.id)).map(p => p.id),
+    bench: pool.filter((_, pi) => !used.has(pi)).map(p => p.id),
     total: Math.round(filled.reduce((a, s) => a + s.value, 0) * 10) / 10,
   };
 }
@@ -271,28 +296,55 @@ export function fairnessLabel(valueGive, valueGet) {
     : { label: `You save ${Math.round((1 - r) * 100)}%`, tone: 'under' };
 }
 
-/** Evaluate me giving `give` to `them` for `get`. Returns null if not fair. */
-function evaluate(ctx, base, me, them, give, get) {
+// Raw numbers for a package, no fairness gates.
+function measure(ctx, base, me, them, give, get) {
   const S = give.reduce((a, id) => a + rosTotal(ctx, id), 0);
   const V = get.reduce((a, id) => a + rosTotal(ctx, id), 0);
   if (V <= 0 || S <= 0) return null;
-  const [lo, hi] = BAND[Math.min(give.length, 2)];
-  if (S < lo * V || S > hi * V) return null;
   const myAfter = lineupValue(ctx, [...me.playerIds.filter(id => !give.includes(id)), ...get]);
-  const myGain = myAfter - base(me);
-  if (myGain < MY_MIN_GAIN) return null;
   const theirAfter = lineupValue(ctx, [...them.playerIds.filter(id => !get.includes(id)), ...give]);
+  const myGain = myAfter - base(me);
   const theirGain = theirAfter - base(them);
-  if (theirGain < -THEIR_LOSS_OK) return null;
+  const [lo, hi] = BAND[Math.min(give.length, 2)];
   return {
     teamId: them.id, teamName: them.name, give, get,
     valueGive: Math.round(S), valueGet: Math.round(V),
     my:    { before: base(me), after: myAfter, gain: Math.round(myGain * 10) / 10 },
     their: { before: base(them), after: theirAfter, gain: Math.round(theirGain * 10) / 10 },
     fairness: fairnessLabel(S, V),
-    // Prefer deals that help both sides and swap near-equal value
+    ratio: S / V, lo, hi, myGainRaw: myGain, theirGainRaw: theirGain,
     score: Math.min(myGain, theirGain + 1.5) + Math.min(myGain, 4) * 0.25 - Math.abs(S - V) / V,
   };
+}
+
+function isFair(m) {
+  return m && m.myGainRaw >= MY_MIN_GAIN && m.theirGainRaw >= -THEIR_LOSS_OK && m.ratio >= m.lo && m.ratio <= m.hi;
+}
+
+/** Evaluate me giving `give` to `them` for `get`. Returns null if not fair. */
+function evaluate(ctx, base, me, them, give, get) {
+  const m = measure(ctx, base, me, them, give, get);
+  return isFair(m) ? m : null;
+}
+
+// When nothing passes the fairness rule, the "most realistic" offer is the one
+// that misses it by the least: still helps me, costs them the least lineup value,
+// and keeps the value swap closest to the band. `gaps` says exactly what's off.
+function closestOffer(measured) {
+  const helpful = measured.filter(m => m && m.myGainRaw > 0);
+  const pool = helpful.length ? helpful : measured.filter(Boolean);
+  if (!pool.length) return null;
+  const miss = m =>
+    Math.max(0, -m.theirGainRaw - THEIR_LOSS_OK) * 3 +
+    Math.max(0, m.lo - m.ratio, m.ratio - m.hi) * 8 +
+    Math.max(0, MY_MIN_GAIN - m.myGainRaw);
+  const best = [...pool].sort((a, b) => miss(a) - miss(b) || b.myGainRaw - a.myGainRaw)[0];
+  const gaps = [];
+  if (best.theirGainRaw < -THEIR_LOSS_OK) gaps.push(`${best.teamName}’s lineup drops ${Math.abs(best.their.gain)} FP/g — expect them to ask for a sweetener`);
+  if (best.ratio > best.hi) gaps.push(`You’d send ${Math.round((best.ratio - 1) * 100)}% more ROS value than you get`);
+  if (best.ratio < best.lo) gaps.push(`You’d get ${Math.round((1 / best.ratio - 1) * 100)}% more ROS value than you send — they’ll likely counter`);
+  if (best.myGainRaw < MY_MIN_GAIN) gaps.push(best.myGainRaw > 0 ? 'Only a small upgrade to your lineup' : 'Wouldn’t improve your starting lineup');
+  return { ...best, closest: true, gaps, fairness: { label: 'Stretch offer', tone: 'stretch' } };
 }
 
 // My tradeable pieces: real ROS value, skill positions, best first
@@ -312,17 +364,17 @@ function packagesFrom(pieces) {
   return out;
 }
 
-// Best fair offers for one target. Drops padded packages (a smaller one already works).
-function offersFor(ctx, base, me, them, targetId, pkgs, limit = 3) {
-  const found = [];
-  for (const pkg of pkgs) {
-    const o = evaluate(ctx, base, me, them, pkg, [String(targetId)]);
-    if (o) found.push(o);
-  }
-  found.sort((a, b) => b.score - a.score);
-  return found
+// Best fair offers for one target; with `fallback`, the closest realistic offer
+// when none are fair. Drops padded packages (a smaller one already works).
+function offersFor(ctx, base, me, them, targetId, pkgs, limit = 3, fallback = false) {
+  const measured = pkgs.map(pkg => measure(ctx, base, me, them, pkg, [String(targetId)]));
+  const found = measured.filter(isFair).sort((a, b) => b.score - a.score);
+  const lean = found
     .filter(o => !found.some(x => x !== o && x.give.length < o.give.length && x.give.every(id => o.give.includes(id))))
     .slice(0, limit);
+  if (lean.length || !fallback) return lean;
+  const c = closestOffer(measured);
+  return c ? [c] : [];
 }
 
 function describeOffer(ctx, o, profiles) {
@@ -335,7 +387,7 @@ function describeOffer(ctx, o, profiles) {
   if (mine.needs.includes(getPos)) parts.push(`fills your ${getPos} need`);
   const fills = givePos.filter(p => theirs.needs.includes(p));
   if (fills.length) parts.push(`gives ${o.teamName} the ${fills.join('/')} help they need`);
-  parts.push(o.their.gain >= 0.3 ? 'improves their lineup too' : 'about lineup-neutral for them');
+  if (!o.closest) parts.push(o.their.gain >= 0.3 ? 'improves their lineup too' : 'about lineup-neutral for them');
   return parts.join(' · ');
 }
 
@@ -364,7 +416,7 @@ export function buildTradeOffers(ctx, myTeamId, targetId) {
   if (rosTotal(ctx, targetId) <= 0) return { offers: [], them, error: 'No rest-of-season projection for this player yet.' };
   const base = baseLineups(ctx);
   const profiles = teamProfiles(ctx);
-  const offers = offersFor(ctx, base, me, them, targetId, packagesFrom(myPieces(ctx, me, 14)))
+  const offers = offersFor(ctx, base, me, them, targetId, packagesFrom(myPieces(ctx, me, 14)), 3, true)
     .map(o => ({ ...o, reason: describeOffer({ ...ctx, myTeamId }, o, profiles) }));
   return { offers, them };
 }
@@ -413,7 +465,32 @@ export function buildTradePlan(ctx, myTeamId) {
       }
     }
   }
-  for (const pos of TRADE_POSITIONS) targetsByPos[pos].sort((a, b) => b.sortKey - a.sortKey).splice(8);
+  for (const pos of TRADE_POSITIONS) {
+    targetsByPos[pos].sort((a, b) => b.sortKey - a.sortKey).splice(8);
+    if (targetsByPos[pos].length) continue;
+    // No fair deal at this position: show the most realistic stretch offers for
+    // the biggest upgrades so there's always something to take to a league-mate.
+    const upgrades = [];
+    for (const other of profiles) {
+      if (other.id === myTeamId) continue;
+      for (const id of other.byPos[pos].ids.slice(0, other.byPos[pos].k + 2)) {
+        const free = lineupValue(c, [...me.playerIds, id]) - base(me);
+        if (free >= 0.5) upgrades.push({ id, other, free });
+      }
+    }
+    upgrades.sort((a, b) => b.free - a.free);
+    for (const u of upgrades.slice(0, 3)) {
+      const them = c.teams.find(t => t.id === u.other.id);
+      const [o] = offersFor(c, base, me, them, u.id, pkgs, 1, true);
+      if (!o) continue;
+      targetsByPos[pos].push({
+        id: u.id, pos, teamId: u.other.id, teamName: u.other.name, closest: true,
+        offer: { ...o, reason: describeOffer(c, o, profiles) },
+        reason: `No fair ${pos} deal exists — this is the closest: ${o.gaps.join('; ') || 'slightly outside the fairness band'}.`,
+        sortKey: o.my.gain,
+      });
+    }
+  }
 
   // ── Trade away ──
   const sells = new Map(sellCandidates(c, me).map(s => [s.id, s.reason]));
@@ -436,13 +513,13 @@ export function buildTradePlan(ctx, myTeamId) {
         .filter(r => TRADE_POSITIONS.includes(positionOf(c, r)) && rosTotal(c, r) > 0)
         .sort((a, b) => (needs.includes(positionOf(c, b)) - needs.includes(positionOf(c, a))) || rosTotal(c, b) - rosTotal(c, a))
         .slice(0, 8);
-      for (const r of returns) {
-        const o = evaluate(c, base, me, them, [id], [r]);
-        if (o && (!best || o.score > best.score)) best = o;
-      }
+      const tried = returns.map(r => measure(c, base, me, them, [id], [r]));
+      for (const o of tried.filter(isFair)) if (!best || o.score > best.score) best = o;
+      if (!best) best = closestOffer(tried);
       fits.push({ teamId: other.id, teamName: other.name, theirGain: Math.round(theirGain * 10) / 10, need: needsAndSurplus(other).needs.includes(pos), best });
     }
-    fits.sort((a, b) => (!!b.best - !!a.best) || (b.need - a.need) || b.theirGain - a.theirGain);
+    const rankFit = f => (f.best ? (f.best.closest ? 1 : 2) : 0);
+    fits.sort((a, b) => rankFit(b) - rankFit(a) || (b.need - a.need) || b.theirGain - a.theirGain);
     away.push({
       id, pos,
       reason: sellReason ?? `Bench depth at ${pos}, where you’re deep — worth more to a team that would start him`,
@@ -458,9 +535,11 @@ export function buildTradePlan(ctx, myTeamId) {
   const byTeam = new Map();
   for (const o of pool) {
     const cur = byTeam.get(o.teamId);
-    if (!cur || o.score > cur.score) byTeam.set(o.teamId, o);
+    const better = !cur || (!!cur.closest - !!o.closest) > 0 || (!!cur.closest === !!o.closest && o.score > cur.score);
+    if (better) byTeam.set(o.teamId, o);
   }
-  const suggested = [...byTeam.values()].sort((a, b) => b.score - a.score).slice(0, 5);
+  const fairFirst = o => (o.closest ? 0 : 1);
+  const suggested = [...byTeam.values()].sort((a, b) => fairFirst(b) - fairFirst(a) || b.score - a.score).slice(0, 5);
 
   return { needs, surplus, profile: mineProfile, targetsByPos, tradeAway: away.slice(0, 6), suggested };
 }
@@ -535,9 +614,22 @@ export function predictMatchup(ctx, mine, theirs) {
     }
   }
 
+  // Slot-by-slot battles: seat each side's starters into the league's slots
+  const theirSeated = optimalLineup(ctx, theirIds, weekly, ctx.slots);
+  const battles = myOpt.starters.map((m, i) => {
+    const t = theirSeated.starters[i] ?? { id: null, value: 0 };
+    const diff = Math.round((m.value - t.value) * 10) / 10;
+    return { slot: m.slot, mine: m.id, theirs: t.id, myProj: m.value, theirProj: t.value, diff };
+  });
+  const edge = Math.round((A.total - B.total) * 10) / 10;
+  const verdict = winProb >= 65 ? 'Favorite' : winProb >= 55 ? 'Slight favorite'
+    : winProb > 45 ? 'Toss-up' : winProb > 35 ? 'Slight underdog' : 'Underdog';
+
   return {
     my: { total: A.total, lineup: myOpt, setTotal: mySetIds ? sideProjection(ctx, mySetIds).total : null },
     their: { total: B.total, ids: theirIds, usedOptimal: !theirs.starters.length },
-    winProb, keyMine, keyTheirs, fixes,
+    winProb, keyMine, keyTheirs, fixes, battles, edge, verdict,
+    slotsWon: battles.filter(b => b.diff > 0.5).length,
+    slotsLost: battles.filter(b => b.diff < -0.5).length,
   };
 }

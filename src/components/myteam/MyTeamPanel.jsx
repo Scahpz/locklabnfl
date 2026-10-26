@@ -236,34 +236,48 @@ function MatchupView({ ctx, team, league, week }) {
       </div>
     );
   }
-  const { opp, my, their, winProb, keyMine, keyTheirs, fixes } = result;
+  const { opp, my, their, winProb, keyMine, keyTheirs, fixes, battles, edge, verdict, slotsWon, slotsLost } = result;
+  const favored = winProb >= 50;
   return (
     <div className="space-y-4">
-      <div className={cn(CARD, 'p-4 space-y-3')}>
-        <div className="text-[11px] text-muted-foreground uppercase tracking-wider">Week {state.matchup.week}</div>
-        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-3">
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-foreground truncate">{team.name}</div>
-            <div className="text-2xl font-bold text-primary tabular-nums">{my.total}</div>
+      {/* Scoreboard */}
+      <div className={cn(CARD, 'p-4 space-y-4 overflow-hidden relative')}>
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Week {state.matchup.week} · Projected</span>
+          <span className={cn('text-[10px] font-bold px-2 py-0.5 rounded-full border',
+            favored ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400' : 'bg-red-500/15 border-red-500/30 text-red-400')}>
+            {verdict}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <TeamBadge name={team.name} total={my.total} highlight={favored} />
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-[10px] font-bold text-muted-foreground bg-white/5 border border-white/8 rounded-full w-7 h-7 flex items-center justify-center">VS</span>
           </div>
-          <span className="text-[10px] font-bold text-muted-foreground">VS</span>
-          <div className="min-w-0 text-right">
-            <div className="text-sm font-semibold text-foreground truncate">{opp.name}</div>
-            <div className="text-2xl font-bold text-foreground tabular-nums">{their.total}</div>
+          <TeamBadge name={opp.name} total={their.total} highlight={!favored} align="right" />
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex h-2.5 rounded-full overflow-hidden bg-white/6">
+            <div className="h-full bg-primary transition-all" style={{ width: `${winProb}%` }} />
+            <div className="h-full bg-white/15 transition-all" style={{ width: `${100 - winProb}%` }} />
+          </div>
+          <div className="flex justify-between text-[11px] tabular-nums">
+            <span className="text-primary font-bold">{winProb}% win</span>
+            <span className="text-muted-foreground">{edge >= 0 ? `+${edge}` : edge} pts projected</span>
+            <span className="text-muted-foreground font-semibold">{100 - winProb}%</span>
           </div>
         </div>
-        <div>
-          <div className="flex justify-between text-[11px] mb-1">
-            <span className="text-primary font-semibold">{winProb}% win</span>
-            <span className="text-muted-foreground">{100 - winProb}%</span>
-          </div>
-          <div className="h-2 rounded-full bg-white/8 overflow-hidden">
-            <div className="h-full bg-primary rounded-full" style={{ width: `${winProb}%` }} />
-          </div>
+
+        <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/5 text-center">
+          <Stat label="Slots won" value={slotsWon} cls="text-emerald-400" />
+          <Stat label="Slots lost" value={slotsLost} cls="text-red-400" />
+          <Stat label="Your set lineup" value={my.setTotal ?? '—'} cls="text-foreground" />
         </div>
         <p className="text-[10px] text-muted-foreground">
-          Your side uses the app’s recommended lineup{my.setTotal != null ? ` (your set lineup projects ${my.setTotal})` : ''}.
-          {their.usedOptimal ? ' Opponent hasn’t set a lineup — using their best projected lineup.' : ' Opponent side uses their lineup as currently set.'}
+          {their.usedOptimal ? `${opp.name} hasn’t set a lineup — using their best projected lineup.` : `${opp.name}’s lineup as currently set.`}
+          {' '}Your side uses the app’s recommended lineup.
         </p>
       </div>
 
@@ -275,18 +289,95 @@ function MatchupView({ ctx, team, league, week }) {
         </div>
       )}
 
-      {[['Your swing players', keyMine], [`${opp.name}’s swing players`, keyTheirs]].map(([title, list]) => (
-        <div key={title} className="space-y-2">
-          <SectionTitle note="highest week-to-week variance">{title}</SectionTitle>
-          <div className={cn(CARD, 'divide-y divide-white/5')}>
-            {list.map(k => (
-              <div key={k.id} className="px-3.5 py-2.5">
-                <PlayerLine ctx={ctx} id={k.id} sub={k.text} />
-              </div>
-            ))}
-          </div>
+      {/* Position battles */}
+      <div className="space-y-2">
+        <SectionTitle icon={Swords} note="projected points by lineup slot">Position battles</SectionTitle>
+        <div className={cn(CARD, 'divide-y divide-white/5')}>
+          {battles.map((bt, i) => <BattleRow key={i} ctx={ctx} battle={bt} />)}
         </div>
-      ))}
+      </div>
+
+      {/* Swing players */}
+      <div className="space-y-2">
+        <SectionTitle note="biggest week-to-week variance">Players who’ll decide it</SectionTitle>
+        <div className="grid sm:grid-cols-2 gap-2">
+          {[[team.name, keyMine, true], [opp.name, keyTheirs, false]].map(([title, list, mine]) => (
+            <div key={title} className={cn(CARD, 'p-3 space-y-2.5')}>
+              <div className={cn('text-[10px] font-bold uppercase tracking-wider truncate', mine ? 'text-primary' : 'text-muted-foreground')}>{title}</div>
+              {list.map(k => <PlayerLine key={k.id} ctx={ctx} id={k.id} sub={k.text} />)}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TeamBadge({ name, total, highlight, align = 'left' }) {
+  const initials = name.replace(/[^A-Za-z0-9 ]/g, '').split(' ').filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '?';
+  return (
+    <div className={cn('min-w-0 flex flex-col gap-1.5', align === 'right' ? 'items-end text-right' : 'items-start')}>
+      <div className={cn('w-10 h-10 rounded-xl flex items-center justify-center text-sm font-black border',
+        highlight ? 'bg-primary/20 border-primary/40 text-primary' : 'bg-white/6 border-white/10 text-muted-foreground')}>
+        {initials}
+      </div>
+      <div className="text-[12px] font-semibold text-foreground truncate max-w-full">{name}</div>
+      <div className={cn('text-3xl font-black tabular-nums leading-none', highlight ? 'text-foreground' : 'text-muted-foreground')}>{total}</div>
+    </div>
+  );
+}
+
+function Stat({ label, value, cls }) {
+  return (
+    <div>
+      <div className={cn('text-base font-bold tabular-nums', cls)}>{value}</div>
+      <div className="text-[10px] text-muted-foreground">{label}</div>
+    </div>
+  );
+}
+
+// "Luther Burden III" → "Burden", "Kenneth Walker Jr." → "Walker"; D/STs keep the team name
+function shortName(name) {
+  if (/D\/ST$/.test(name)) return name.replace(/ D\/ST$/, '').split(' ').slice(-1)[0] + ' D/ST';
+  const parts = name.split(' ').filter(w => !/^(jr\.?|sr\.?|ii|iii|iv|v)$/i.test(w));
+  return parts[parts.length - 1] ?? name;
+}
+
+// One lineup slot: my player ◂ slot ▸ their player, winner highlighted, share bar below
+function BattleRow({ ctx, battle }) {
+  const { slot, mine, theirs, myProj, theirProj, diff } = battle;
+  const total = myProj + theirProj;
+  const myShare = total > 0 ? (myProj / total) * 100 : 50;
+  const win = diff > 0.5, lose = diff < -0.5;
+  const side = (id, proj, highlight, alignRight) => (
+    <div className={cn('flex items-center gap-2 min-w-0', alignRight && 'flex-row-reverse text-right')}>
+      {id ? (
+        <PlayerAvatar photo={ctx.playersById[id]?.photo_url} team={ctx.playersById[id]?.team ?? ctx.index?.[id]?.t} className="w-7 h-7 flex-shrink-0" />
+      ) : <div className="w-7 h-7 rounded-full border border-dashed border-white/15 flex-shrink-0" />}
+      <div className="min-w-0">
+        <div className={cn('flex items-center gap-1 min-w-0', alignRight && 'justify-end')}>
+          <span className={cn('text-[12px] truncate', highlight ? 'font-semibold text-foreground' : 'text-muted-foreground')}>
+            {id ? shortName(nameOf(ctx, id)) : 'Empty'}
+          </span>
+          {id && ctx.playersById[id] && <InjuryTag player={ctx.playersById[id]} />}
+        </div>
+        <div className={cn('text-[13px] font-bold tabular-nums', highlight ? 'text-emerald-400' : 'text-muted-foreground')}>{proj.toFixed(1)}</div>
+      </div>
+    </div>
+  );
+  return (
+    <div className="px-3 py-2.5 space-y-1.5">
+      <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
+        {side(mine, myProj, win || (!lose && myProj >= theirProj), false)}
+        <span className="text-[9px] font-bold text-muted-foreground bg-white/5 border border-white/8 rounded-md px-1.5 py-0.5 w-12 text-center">
+          {SLOT_LABEL[slot] ?? slot}
+        </span>
+        {side(theirs, theirProj, lose || (!win && theirProj > myProj), true)}
+      </div>
+      <div className="flex h-1 rounded-full overflow-hidden bg-white/6">
+        <div className={cn('h-full', win ? 'bg-emerald-500/70' : lose ? 'bg-white/20' : 'bg-amber-500/60')} style={{ width: `${myShare}%` }} />
+        <div className={cn('h-full', lose ? 'bg-red-500/60' : 'bg-white/10')} style={{ width: `${100 - myShare}%` }} />
+      </div>
     </div>
   );
 }
@@ -365,6 +456,7 @@ const FAIR_CLS = {
   even:  'bg-emerald-500/15 border-emerald-500/30 text-emerald-400',
   under: 'bg-sky-500/15 border-sky-500/30 text-sky-400',
   over:  'bg-amber-500/15 border-amber-500/30 text-amber-400',
+  stretch: 'bg-orange-500/15 border-orange-500/35 text-orange-400',
 };
 
 function FairChip({ offer }) {
@@ -471,7 +563,7 @@ function TradeAway({ ctx, team, plan }) {
                           <FairChip offer={f.best} />
                         </span>
                       ) : (
-                        <span className="text-[10px] text-muted-foreground flex-shrink-0">no fair 1-for-1</span>
+                        <span className="text-[10px] text-muted-foreground flex-shrink-0">no 1-for-1 return</span>
                       )}
                     </button>
                     {open === key && f.best && <OfferCard ctx={ctx} offer={f.best} myId={team.id} myName={team.name} compact />}
@@ -521,7 +613,7 @@ function TargetsByPosition({ ctx, team, plan }) {
                 <span className="text-[11px] text-muted-foreground">Give {t.offer.give.map(id => nameOf(ctx, id)).join(' + ')}</span>
                 <FairChip offer={t.offer} />
               </div>
-              <p className="text-[11px] text-muted-foreground">{t.reason}</p>
+              <p className={cn('text-[11px]', t.closest ? 'text-orange-300/90' : 'text-muted-foreground')}>{t.reason}</p>
             </button>
             {open === t.id && <OfferCard ctx={ctx} offer={t.offer} myId={team.id} myName={team.name} compact />}
           </div>
@@ -577,7 +669,12 @@ function ManualBuilder({ ctx, team, target, setTarget }) {
           {result.error && <p className="text-xs text-muted-foreground">{result.error}</p>}
           {!result.error && result.offers.length === 0 && (
             <p className={cn(CARD, 'p-4 text-xs text-muted-foreground')}>
-              No fair offer from your roster — anything that helps your lineup would leave {result.them?.name ?? 'them'} clearly worse.
+              You don’t have tradeable players with rest-of-season value to build an offer from.
+            </p>
+          )}
+          {result.offers[0]?.closest && (
+            <p className="text-[11px] text-orange-300/90">
+              No offer from your roster passes the fairness check — here’s the most realistic one to start the conversation.
             </p>
           )}
           {result.offers.map((o, i) => <OfferCard key={i} ctx={ctx} offer={o} myId={team.id} myName={team.name} />)}
@@ -635,6 +732,13 @@ function OfferCard({ ctx, offer, myId, myName, compact }) {
         <SideChange title={myName} side={offer.my} labelsBefore={labels.myBefore} labelsAfter={labels.myAfter} />
         <SideChange title={offer.teamName} side={offer.their} labelsBefore={labels.theirBefore} labelsAfter={labels.theirAfter} />
       </div>
+      {offer.closest && offer.gaps?.length > 0 && (
+        <div className="rounded-lg bg-orange-500/8 border border-orange-500/20 px-3 py-2 space-y-1">
+          {offer.gaps.map((g, i) => (
+            <p key={i} className="text-[11px] text-orange-300 flex items-start gap-1.5"><AlertTriangle className="w-3 h-3 flex-shrink-0 mt-0.5" />{g}</p>
+          ))}
+        </div>
+      )}
       <p className="text-[11px] text-muted-foreground">ROS value {offer.valueGive} for {offer.valueGet}{offer.reason ? ` · ${offer.reason}` : ''}</p>
     </div>
   );

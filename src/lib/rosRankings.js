@@ -14,7 +14,7 @@ const SOS_WEIGHT   = 0.35;  // how far an easy/hard opponent moves a weekly proj
 const TREND_WEIGHT = 0.08;  // ±8% for a maxed-out usage trend (momentum ±100)
 const IR_WEEKS     = 4;     // assumed minimum absence for IR / PUP
 
-export const ROS_POSITIONS = ['QB', 'RB', 'WR', 'TE', 'DEF'];
+export const ROS_POSITIONS = ['QB', 'RB', 'WR', 'TE', 'K', 'DEF'];
 
 function injuryWeekMultiplier(key, weekIndex) {
   if (!key) return 1;

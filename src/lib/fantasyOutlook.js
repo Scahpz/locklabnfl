@@ -115,6 +115,10 @@ export function attachOutlookContext(players, outlook, scoring = 'ppr') {
   // Fresh reason arrays — the live-player cache is shared, so never mutate it in place
   const next = players.map(p => ({ ...p, injury_reasons: [...(p.injury_reasons ?? [])] }));
   for (const p of next) {
+    if (p.position === 'K' && p.opponent && p.opponent !== 'TBD') {
+      p.k_context = matchupFor(outlook, 'K', p.opponent, scoring);
+      continue;
+    }
     if (p.position !== 'DEF' || !p.opponent || p.opponent === 'TBD') continue;
     p.dst_context = {
       oppVsDst: matchupFor(outlook, 'DEF', p.opponent, scoring),

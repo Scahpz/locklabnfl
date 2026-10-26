@@ -43,15 +43,15 @@ function matchupRatingLabel(tier2Score) {
 // ─── Positional constants ─────────────────────────────────────────────────────
 
 // "Elite week" ceiling per position (not theoretical max, just a great week)
-const POS_TOP_FP = { QB: 28, RB: 22, WR: 20, TE: 16, DEF: 18 };
+const POS_TOP_FP = { QB: 28, RB: 22, WR: 20, TE: 16, K: 14, DEF: 18 };
 
 // Replacement-level FP — the floor of a waiver-wire starter in a 12-team league.
-const REPLACEMENT_LEVEL = { QB: 12, RB: 4, WR: 5, TE: 2, DEF: 4 };
+const REPLACEMENT_LEVEL = { QB: 12, RB: 4, WR: 5, TE: 2, K: 6, DEF: 4 };
 
 // Roster-slot based START/FLEX thresholds for a 12-team 1QB/2RB/2WR/1TE/1FLEX league.
 // Scaled proportionally by s.leagueSize at runtime.
-const STARTER_COUNTS = { QB: 12, RB: 24, WR: 24, TE: 12, DEF: 12 };
-const FLEX_COUNTS    = { QB: 6,  RB: 12, WR: 12, TE: 4,  DEF: 0  };
+const STARTER_COUNTS = { QB: 12, RB: 24, WR: 24, TE: 12, K: 12, DEF: 12 };
+const FLEX_COUNTS    = { QB: 6,  RB: 12, WR: 12, TE: 4,  K: 0, DEF: 0  };
 
 // ─── Dynamic variance ─────────────────────────────────────────────────────────
 // Coefficient of variation (std / mean) for floor/ceiling spread.
@@ -165,6 +165,9 @@ export function fantasyScore(player, prop, settings) {
   if (position === 'DEF') {
     return finishScore(player, prop, s, criteria, tier1, projFPBase, dstMatchup(player, criteria));
   }
+  if (position === 'K') {
+    return finishScore(player, prop, s, criteria, tier1, projFPBase, kickerMatchup(player, criteria));
+  }
 
   const defStatKey   = getDefStatKey(propType, position);
   const teamDefStats = (defStatKey && opponent) ? TEAM_STATS[opponent] ?? null : null;
@@ -252,6 +255,45 @@ function dstMatchup(player, criteria) {
   const qC = { label: 'Defense Quality', score: pct(qScore, 5), maxScore: 5, tip: qTip };
 
   return { tier2, tier3Override: { criteria: [injC, qC], score: injC.score + qC.score } };
+}
+
+// ─── Kicker matchup ───────────────────────────────────────────────────────────
+// Kickers score off their offense's scoring chances and what opponents allow:
+//   player.k_context — FP this opponent allows to kickers this season (season outlook)
+//   player.implied_pts — own team's implied points from total + spread
+function kickerMatchup(player, criteria) {
+  const opp = player.opponent ?? '';
+  const pct = (v, max) => parseFloat((clamp(v, 0, 1) * max).toFixed(2));
+
+  let oppScore = 0.5, oppTip = 'Season data loading — neutral';
+  const m = player.k_context;
+  if (m) {
+    oppScore = 0.5 + (m.allowed - m.leagueAvg) / Math.max(m.leagueAvg, 1) * 1.2;
+    oppTip = `${opp} allows ${m.allowed.toFixed(1)} FP/g to kickers (#${m.rank} of ${m.teams}, avg ${m.leagueAvg.toFixed(1)})`;
+  }
+  criteria.push({ label: 'Opponent vs Kickers', score: pct(oppScore, 10), maxScore: 10, tip: oppTip });
+
+  const implied = player.implied_pts;
+  const impScore = implied != null ? 0.5 + (implied - 22) / 12 : 0.5;
+  criteria.push({
+    label: 'Team Implied Points', score: pct(impScore, 8), maxScore: 8,
+    tip: implied != null ? `${player.team} implied for ${implied.toFixed(1)} pts — more drives, more kicks` : 'No betting line yet — neutral',
+  });
+
+  const isHome = player.props?.[0]?.is_home ?? false;
+  const homeScore = (isHome ? 0.65 : 0.35) * 2;
+  criteria.push({ label: 'Home/Away', score: parseFloat(homeScore.toFixed(2)), maxScore: 2, tip: isHome ? 'Home game' : 'Away game' });
+
+  const tier2 = criteria.slice(-3).reduce((a, c) => a + c.score, 0);
+
+  // Role/usage don't apply to kickers — health is the whole tier
+  const injKey = player.injury_key ?? normalizeInjury(player.injury_status);
+  const health = injKey ? ({ out: 0, ir: 0, pup: 0, sus: 0, doubtful: 0.1, questionable: 0.5, returning: 0.8 }[injKey] ?? 1) : 1;
+  const injC = {
+    label: 'Injury Status', score: pct(health, 15), maxScore: 15,
+    tip: [injKey ? INJURY_META[injKey].long : 'Healthy', ...(player.injury_reasons ?? [])].join(' · '),
+  };
+  return { tier2, tier3Override: { criteria: [injC], score: injC.score } };
 }
 
 // Tiers 3–4, format bonus, verdict and floor/ceiling — shared by every position.

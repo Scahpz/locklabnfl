@@ -37,7 +37,7 @@ const PROP_LABELS = {
   fantasy_points:  'Fantasy Pts',
 };
 
-const POSITIONS = ['QB', 'RB', 'WR', 'TE', 'D/ST'];
+const POSITIONS = ['QB', 'RB', 'WR', 'TE', 'K', 'D/ST'];
 
 // ─── Shared UI primitives ─────────────────────────────────────────────────────
 
