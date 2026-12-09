@@ -24,6 +24,13 @@ function devig(overOdds, underOdds) {
   return total > 0 ? rawOver / total : 0.5;
 }
 
+// Share of the final probability taken from the de-vigged market price
+const MARKET_SHRINK = 0.5;
+// Raw model-vs-market gap (percentage points) treated as missing information
+const MARKET_KNOWS_GAP_PP = 30;
+// Fewest games of real data before the model may call a bet
+const MIN_SAMPLE_GAMES = 5;
+
 /**
  * @param {object} prop   — prop object with over_odds, under_odds, poisson_hit_prob, etc.
  * @param {object} grade  — result of gradeProp(prop): { verdict, confidence, lean, dataQuality }
@@ -51,21 +58,37 @@ export function calcEVVerdict(prop, grade) {
   }
 
   const marketOverProb = devig(overOdds, underOdds);
+  const hasRealOdds = overOdds !== -110 || underOdds !== -110;
+  // Box-score models don't see injuries, snap-count changes or role shifts; the
+  // market does. A huge raw disagreement is usually that missing information,
+  // not value — and every estimate gets shrunk halfway toward the market.
+  const rawGapPP = Math.abs(modelOverProb - marketOverProb) * 100;
+  if (hasRealOdds) {
+    modelOverProb = MARKET_SHRINK * marketOverProb + (1 - MARKET_SHRINK) * modelOverProb;
+  }
   const direction  = modelOverProb >= 0.5 ? 'OVER' : 'UNDER';
   const modelProb  = direction === 'OVER' ? modelOverProb  : 1 - modelOverProb;
   const marketProb = direction === 'OVER' ? marketOverProb : 1 - marketOverProb;
   const edgePP     = Math.round((modelProb - marketProb) * 1000) / 10;
-  const hasRealOdds = overOdds !== -110 || underOdds !== -110;
 
-  // TRAP: grading says UNSAFE with full data, OR the book has inflated the vig
-  if ((grade.verdict === 'UNSAFE' && grade.dataQuality === 'full') || isJuiced) {
-    return { tier: 'TRAP', label: 'TRAP', direction, edgePP, modelProb, marketProb, hasRealOdds };
+  // No game logs for this prop (1Q/1H/long props, unmatched players) → no
+  // verdict. Matchup context alone used to grade these as BET IT and rank
+  // them above props with real history.
+  const games = Math.max(prop.last_20_games?.length || 0, prop.last_10_games?.length || 0);
+  if (prop.data_unavailable === true || (grade.dataQuality === 'market' && prop.poisson_hit_prob == null) || games === 0) {
+    return { tier: 'PRESEASON', label: 'NO DATA', direction, edgePP, modelProb, marketProb, hasRealOdds };
   }
 
-  // No analytics at all (pure market data) → show PRESEASON instead of misleading SKIP.
-  // Only fires when dataQuality is 'market' — not when we have Sleeper or backend stats.
-  if (grade.dataQuality === 'market' && prop.poisson_hit_prob == null) {
-    return { tier: 'PRESEASON', label: 'PRE-SEASON', direction, edgePP, modelProb, marketProb, hasRealOdds };
+  // TRAP: grading says UNSAFE with full data, the book has inflated the vig, or
+  // the market disagrees with recent form so hard that it must know something
+  const marketKnows = hasRealOdds && rawGapPP >= MARKET_KNOWS_GAP_PP;
+  if ((grade.verdict === 'UNSAFE' && grade.dataQuality === 'full') || isJuiced || marketKnows) {
+    return { tier: 'TRAP', label: 'TRAP', direction, edgePP, modelProb, marketProb, hasRealOdds, marketKnows };
+  }
+
+  // Too few games for the hit rate to mean anything — never call it a bet
+  if (games < MIN_SAMPLE_GAMES) {
+    return { tier: 'RED', label: 'SKIP', direction, edgePP, modelProb, marketProb, hasRealOdds, lowSample: true };
   }
 
   let tier, label;
@@ -107,6 +130,6 @@ export const TIER_CONFIG = {
   PRESEASON: {
     dot:   'bg-sky-400',
     badge: 'bg-sky-500/15 border-sky-500/35 text-sky-400',
-    label: 'PRE-SEASON',
+    label: 'NO DATA',
   },
 };

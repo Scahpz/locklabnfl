@@ -5,7 +5,7 @@ import { getNFLWeek } from '@/lib/nflWeek';
 import TeamLogo from '@/components/common/TeamLogo';
 import InjuryTag from '@/components/common/InjuryTag';
 import PropGradeChecklist from '@/components/props/PropGradeChecklist';
-import { gradeProp } from '@/lib/grading';
+import { gradeForDisplay } from '@/lib/grading';
 import { calcEVVerdict, TIER_CONFIG } from '@/lib/verdict';
 import { useParlay } from '@/lib/ParlayContext';
 import { base44 } from '@/api/base44Client';
@@ -48,7 +48,11 @@ const propTypeLabels = {
 
 export default function PlayerRow({ playerName, props, allPlayerProps, rank, totalCount, verdicts, aiLoading, activeSource, onOpenDetail }) {
   const [expanded, setExpanded] = useState(false);
-  const [activeType, setActiveType] = useState(() => props[0]?.prop_type);
+  // Only a tab the user tapped is sticky. Otherwise follow the row's top-ranked
+  // prop: rows first render before game logs arrive (market-only ranking), and
+  // freezing that first pick left cards grading 1Q/1H props with no history.
+  const [pickedType, setActiveType] = useState(null);
+  const activeType = props.some(p => p.prop_type === pickedType) ? pickedType : props[0]?.prop_type;
   const [tracked, setTracked] = useState(false);
   const { addLeg, isSelected } = useParlay();
 
@@ -74,7 +78,8 @@ export default function PlayerRow({ playerName, props, allPlayerProps, rank, tot
     return { ...activeProp, line, over_odds: overOdds, under_odds: underOdds, hit_rate_last_10: dynamicHitRate, edge: dynamicEdge };
   }, [activeProp, platformBook]);
 
-  const grade     = gradeProp(gradedProp);
+  // Same grading the AI Rank sort uses, so the card's verdict matches its rank
+  const grade     = gradeForDisplay(gradedProp);
   const evVerdict = calcEVVerdict(gradedProp, grade);
   const isOver    = evVerdict.direction === 'OVER';
 

@@ -70,12 +70,22 @@ function _buildScheduleMap(schedRes) {
   return map;
 }
 
+// ESPN rejects date-range scoreboard queries (400), so fetch the regular season
+// week by week and merge into one { events } response.
+async function _fetchSeasonSchedule(season) {
+  const weeks = await Promise.all(Array.from({ length: 18 }, (_, i) =>
+    fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${season}&seasontype=2&week=${i + 1}`)
+      .then(r => r.ok ? r.json() : null).catch(() => null)
+  ));
+  return { events: weeks.flatMap(w => w?.events ?? []) };
+}
+
 export async function loadSleeperHistory() {
   if (_memCache && Date.now() - _memCache.ts < CACHE_TTL_MS) return _memCache;
 
   const season      = await _resolveSeason();
   const priorSeason = season - 1;
-  const CACHE_KEY   = `locklab_sl_hist3_${season}`; // v3: loads both current + prior season
+  const CACHE_KEY   = `locklab_sl_hist4_${season}`; // v4: per-week ESPN schedule (opp/date on logs)
 
   try {
     const raw = sessionStorage.getItem(CACHE_KEY);
@@ -90,15 +100,13 @@ export async function loadSleeperHistory() {
 
   // Fetch everything in parallel:
   //   1 players list
-  //   2 ESPN schedules (current + prior season)
+  //   2 × 18 ESPN weekly schedules (current + prior season)
   //   18 × current season Sleeper weekly stats
   //   18 × prior season Sleeper weekly stats
   const [playersData, schedResCurr, schedResPrior, ...weekResultsAll] = await Promise.all([
     fetch('https://api.sleeper.app/v1/players/nfl').then(r => r.ok ? r.json() : {}),
-    fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${season}0901-${season + 1}0201&limit=300`)
-      .then(r => r.ok ? r.json() : null).catch(() => null),
-    fetch(`https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?dates=${priorSeason}0901-${season}0201&limit=300`)
-      .then(r => r.ok ? r.json() : null).catch(() => null),
+    _fetchSeasonSchedule(season),
+    _fetchSeasonSchedule(priorSeason),
     // current season weeks 1-18
     ...Array.from({ length: 18 }, (_, i) =>
       fetch(`https://api.sleeper.app/v1/stats/nfl/regular/${season}/${i + 1}`)

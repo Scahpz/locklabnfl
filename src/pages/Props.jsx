@@ -26,12 +26,12 @@ import AIPicksPanel from '@/pages/AIPicks';
 import { useParlay } from '@/lib/ParlayContext';
 
 // ── Game-log localStorage cache ───────────────────────────────────────────────
-const GL_CACHE_PREFIX = 'locklab_gl_v12_';
+const GL_CACHE_PREFIX = 'locklab_gl_v13_';
 const GL_TTL_MS = 2 * 60 * 60 * 1000; // 2-hour TTL per entry
 // Wipe all older cache versions on load
 for (let i = localStorage.length - 1; i >= 0; i--) {
   const k = localStorage.key(i);
-  if (k && k.startsWith('locklab_gl_') && !k.startsWith('locklab_gl_v12_')) {
+  if (k && k.startsWith('locklab_gl_') && !k.startsWith('locklab_gl_v13_')) {
     localStorage.removeItem(k);
   }
 }
@@ -300,11 +300,14 @@ export default function Props() {
       .then(r => r.ok ? r.json() : null)
       .then(ctx => {
         if (!ctx) return;
+        // Merge, don't replace: the ESPN odds effect below usually lands first, and
+        // replacing wiped its spreads and dropped game_totals entirely.
         setTeamContext(prev => ({
+          ...prev,
           teams:        { ...TEAM_STATS, ...ctx.teams },   // live data wins, fallback fills gaps
           injuries:     ctx.injuries    || {},
           back_to_back: ctx.back_to_back || [],
-          game_spreads: ctx.game_spreads || {},
+          game_spreads: { ...prev.game_spreads, ...ctx.game_spreads },
         }));
         // Update the grading engine's league-average baselines with real computed values
         if (ctx.league_avgs && Object.keys(ctx.league_avgs).length) {
@@ -320,29 +323,40 @@ export default function Props() {
   useEffect(() => {
     if (!rawProps.length || isDemoMode()) return;
     const ctrl = new AbortController();
-    fetch('https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard', { signal: ctrl.signal })
-      .then(r => r.ok ? r.json() : null)
-      .then(data => {
-        if (!data?.events?.length) return;
+    const SB = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+    const getSB = url => fetch(url, { signal: ctrl.signal }).then(r => r.ok ? r.json() : null);
+    // ESPN's default scoreboard stays on the just-finished week (no odds) until
+    // midweek, while props are already up for the next one — so fetch both.
+    getSB(SB)
+      .then(async cur => {
+        const wk = cur?.week?.number;
+        const st = cur?.season?.type ?? 2;
+        const next = wk ? await getSB(`${SB}?week=${wk + 1}&seasontype=${st}`).catch(() => null) : null;
+        return [...(next?.events || []), ...(cur?.events || [])];
+      })
+      .then(events => {
+        if (!events.length) return;
         const game_spreads = {};
         const game_totals  = {};
-        for (const event of data.events) {
+        for (const event of events) {
           const comp = event.competitions?.[0];
           if (!comp) continue;
           const odds = comp.odds?.[0];
           if (!odds) continue;
           const teams = comp.competitors || [];
-          const home = teams.find(t => t.homeAway === 'home')?.team?.abbreviation || '';
-          const away = teams.find(t => t.homeAway === 'away')?.team?.abbreviation || '';
+          // ESPN abbreviations → the props' (Underdog) format
+          const fix = a => ({ WSH: 'WAS', LA: 'LAR' }[a] ?? a);
+          const home = fix(teams.find(t => t.homeAway === 'home')?.team?.abbreviation || '');
+          const away = fix(teams.find(t => t.homeAway === 'away')?.team?.abbreviation || '');
           if (!home || !away) continue;
           const key = `${away}@${home}`;
-          if (odds.spread    != null) game_spreads[key] = odds.spread;    // home spread
-          if (odds.overUnder != null) game_totals[key]  = odds.overUnder; // game O/U
+          if (odds.spread    != null && game_spreads[key] == null) game_spreads[key] = odds.spread;    // home spread
+          if (odds.overUnder != null && game_totals[key]  == null) game_totals[key]  = odds.overUnder; // game O/U
         }
         setTeamContext(prev => ({
           ...prev,
-          game_spreads: { ...game_spreads, ...prev.game_spreads },
-          game_totals:  { ...game_totals,  ...prev.game_totals  },
+          game_spreads: { ...prev.game_spreads, ...game_spreads },
+          game_totals:  { ...prev.game_totals,  ...game_totals  },
         }));
       })
       .catch(() => {});
@@ -954,17 +968,20 @@ export default function Props() {
     // flood the top of the list. Only applies to AI Rank sort with no active filters.
     const isUnfiltered = selectedGames.length === 0 && selectedPlayers.length === 0 && selectedTypes.length === 0 && selectedSources.length === 0 && selectedPositions.length === 0 && listHomeAway === 'all';
     if (sortBy === 'ai_rank' && isUnfiltered) {
-      const teamCount = {};
-      const capped = [];
-      const overflow = [];
+      // Applied within each verdict tier, so a team's 4th BET IT still ranks
+      // above every LEAN / SKIP instead of dropping to the bottom of the list.
+      const tiers = new Map();
       for (const p of result) {
+        const tier = Math.floor(rankScore(p) / 10000);
+        if (!tiers.has(tier)) tiers.set(tier, { teamCount: {}, capped: [], overflow: [] });
+        const bucket = tiers.get(tier);
         const t = (p.team || '').toUpperCase();
-        teamCount[t] = (teamCount[t] || 0) + 1;
-        if (teamCount[t] <= 3) capped.push(p);
-        else overflow.push(p);
+        bucket.teamCount[t] = (bucket.teamCount[t] || 0) + 1;
+        (bucket.teamCount[t] <= 3 ? bucket.capped : bucket.overflow).push(p);
       }
-      // Append overflow after all capped props so nothing is hidden — just reordered
-      return [...capped, ...overflow];
+      // Overflow goes after the tier's capped props — nothing hidden, just reordered
+      return [...tiers.keys()].sort((a, b) => b - a)
+        .flatMap(k => [...tiers.get(k).capped, ...tiers.get(k).overflow]);
     }
 
     return result;

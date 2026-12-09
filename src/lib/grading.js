@@ -1,3 +1,4 @@
+import { calcEVVerdict } from '@/lib/verdict';
 import { getPrevLines } from '@/lib/liveData';
 import { NFL_LEAGUE_AVGS, QB_TIER, QB_TIER_SCORE } from '@/lib/teamStats';
 
@@ -723,6 +724,8 @@ export function dropHiddenTdUnders(props) {
   return (props || []).filter(p => !isHiddenTdUnder(p));
 }
 
+const TIER_RANK = { GREEN: 3, YELLOW: 2, RED: 1, TRAP: 0, PRESEASON: 0 };
+
 export function rankScore(prop) {
   const logs = prop.last_10_games || [];
   let p = prop;
@@ -752,5 +755,8 @@ export function rankScore(prop) {
   else if (unImplied < 0.05) mult = 0.05;  // mirrored: near-impossible under
   else if (unImplied < 0.10) mult = 0.20;
 
-  return raw * mult;
+  // The betting verdict is the primary key: every BET IT ranks above every LEAN,
+  // above SKIP, with TRAP / no-history last. Within a tier the score above orders.
+  const tier = calcEVVerdict(p, grade).tier;
+  return (TIER_RANK[tier] ?? 0) * 10000 + raw * mult;
 }
